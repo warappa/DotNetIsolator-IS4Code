@@ -5,7 +5,8 @@
 #include <mono/metadata/debug-helpers.h>
 #include <mono/metadata/metadata.h>
 #include <mono/metadata/reflection.h>
-#include <mono-wasi/driver.h>
+#include <mono/metadata/object.h>
+#include <wasm/driver.h>
 
 typedef struct RunnerInvocation {
 	MonoGCHandle target;
@@ -108,7 +109,7 @@ MonoMethod* serialize_return_value_dotnet_method;
 MonoGenericInst *
 mono_metadata_get_generic_inst(int type_argc, MonoType **type_argv);
 
-void* deserialize_param(void* length_prefixed_buffer, MonoType* param_type, MonoGCHandle* value_handle, MonoObject** exception_buf, MonoString** exception_msg) {
+void* deserialize_param(void* length_prefixed_buffer, MonoType* param_type, MonoGCHandle* value_handle, MonoObject** exception_buf) {
 	if (!length_prefixed_buffer) {
 		return NULL;
 	}
@@ -132,7 +133,7 @@ void* deserialize_param(void* length_prefixed_buffer, MonoType* param_type, Mono
 		MonoMethod* inflated_method = mono_class_inflate_generic_method(deserialize_param_dotnet_method, (MonoGenericContext*)context);
 
 		void* method_params[2] = { length_prefixed_buffer + 4, length_prefixed_buffer };
-		result = mono_wasm_invoke_method(
+		result = mono_runtime_invoke(
 			inflated_method,
 			NULL,
 			method_params,
@@ -140,7 +141,6 @@ void* deserialize_param(void* length_prefixed_buffer, MonoType* param_type, Mono
 
 		if (*exception_buf) {
 			*value_handle = NULL;
-			*exception_msg = (MonoString*)result;
 			return NULL;
 		}
 
@@ -168,7 +168,7 @@ void* deserialize_param(void* length_prefixed_buffer, MonoType* param_type, Mono
 	return must_unbox ? mono_object_unbox(result) : result;
 }
 
-void serialize_return_value(MonoObject* value, RunnerInvocation* invocation, MonoObject** exception_buf, MonoString** exception_msg) {
+void serialize_return_value(MonoObject* value, RunnerInvocation* invocation, MonoObject** exception_buf) {
 	if (!value) {
 		invocation->result_ptr = NULL;
 		return;
@@ -185,10 +185,9 @@ void serialize_return_value(MonoObject* value, RunnerInvocation* invocation, Mon
 	}
 
 	void* method_params[] = { value };
-	MonoObject* byte_array = mono_wasm_invoke_method(serialize_return_value_dotnet_method, NULL, method_params, exception_buf);
+	MonoObject* byte_array = mono_runtime_invoke(serialize_return_value_dotnet_method, NULL, method_params, exception_buf);
 
 	if (*exception_buf) {
-		*exception_msg = (MonoString*)byte_array;
 		return;
 	}
 
@@ -207,7 +206,6 @@ MonoString* empty_string_on_null(MonoString* str) {
 __attribute__((export_name("dotnetisolator_invoke_method")))
 void dotnetisolator_invoke_method(RunnerInvocation* invocation) {
 	MonoObject* exc = NULL;
-	MonoString* exc_msg = NULL;
 
 	MonoMethodSignature* signature = NULL;
 	if (invocation->method_ptr) {
@@ -225,7 +223,7 @@ void dotnetisolator_invoke_method(RunnerInvocation* invocation) {
 			param_type = mono_signature_get_params(signature, &param_iter);
 		}
 
-		method_params[i] = deserialize_param(arg_length_prefixed_buffer, param_type, &arg_handles[i], &exc, &exc_msg);
+		method_params[i] = deserialize_param(arg_length_prefixed_buffer, param_type, &arg_handles[i], &exc);
 		
 		if (exc) {
 			break;
@@ -246,9 +244,8 @@ void dotnetisolator_invoke_method(RunnerInvocation* invocation) {
 					invocation->method_ptr = method;
 				}
 			}
-			result = mono_wasm_invoke_method(invocation->method_ptr, target, method_params, &exc);
+			result = mono_runtime_invoke(invocation->method_ptr, target, method_params, &exc);
 			if (exc) {
-				exc_msg = (MonoString*)result;
 				result = NULL;
 			}
 		} else {
@@ -262,15 +259,16 @@ void dotnetisolator_invoke_method(RunnerInvocation* invocation) {
 		}
 
 		if (!exc) {
-			serialize_return_value(result, invocation, &exc, &exc_msg);
+			serialize_return_value(result, invocation, &exc);
 		}
 	}
 
 	if (exc) {
 		// Return a string representation of the error
+		MonoObject* ignored_tostring_exception;
 		invocation->result_type = RESULT_TYPE_HANDLE;
-		invocation->result_exception = empty_string_on_null(exc_msg);
-		serialize_return_value(exc, invocation, &exc, &exc_msg);
+		invocation->result_exception = empty_string_on_null(mono_object_to_string(exc, &ignored_tostring_exception));
+		serialize_return_value(exc, invocation, &exc);
 	}
 }
 
@@ -279,10 +277,12 @@ MonoGCHandle dotnetisolator_deserialize_object(void* length_prefixed_buffer, Mon
 	//printf("addr: %p; len: %i; first: %i\n", length_prefixed_buffer, ((int*)length_prefixed_buffer)[0], ((unsigned char*)length_prefixed_buffer)[4]);
 	MonoGCHandle result;
 	MonoObject* exc = NULL;
-	deserialize_param(length_prefixed_buffer, NULL, &result, &exc, err_msg);
+	deserialize_param(length_prefixed_buffer, NULL, &result, &exc);
 
 	if (exc) {
-		// Return the exception handle
+		// Return a string representation of the error and the exception handle
+		MonoObject* ignored_tostring_exception;
+		*err_msg = empty_string_on_null(mono_object_to_string(exc, &ignored_tostring_exception));
 		*class = mono_object_get_class(exc);
 		return (MonoGCHandle)mono_gchandle_new(exc, /* pinned */ 0);
 	} else {
@@ -320,11 +320,13 @@ void dotnetisolator_unreflect_member(MonoGCHandle gcHandle, int* type, void** pt
 		ptr
 	};
 	
-	MonoObject* exc;
-	MonoObject* result = mono_wasm_invoke_method(get_member_handle_dotnet_method, NULL, method_params, &exc);
+	MonoObject* exc = NULL;
+	mono_runtime_invoke(get_member_handle_dotnet_method, NULL, method_params, &exc);
 
 	if (exc) {
-		*exception_msg = (MonoString*)result;
+		// Return a string representation of the error
+		MonoObject* ignored_tostring_exception;
+		*exception_msg = empty_string_on_null(mono_object_to_string(exc, &ignored_tostring_exception));
 		return;
 	}
 

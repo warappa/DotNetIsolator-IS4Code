@@ -1,11 +1,10 @@
-﻿// This entrypoint is a no-op because we only want the wasm _start export to start
-// the .NET runtime and then not do anything. The real work happens when the host
-// uses an export to pass in some other .NET assemblies to execute.
+// This entrypoint starts the .NET runtime and warms up serialization. The real
+// work happens when the host uses exports to pass in assemblies and invoke code.
 
 AppContext.SetSwitch("System.Resources.UseSystemResourceKeys", true);
 AppContext.SetSwitch("System.Globalization.Invariant", true);
 
-// For preinit, warm up the serialization code paths
+// Warm up the serialization code paths.
 var captured = new { prop1 = new List<string> { "a", "b" } };
 var lambda = (string a, bool b) => { Console.WriteLine(a + b + captured.prop1.Count + System.Runtime.InteropServices.RuntimeInformation.OSArchitecture); };
 var serialized2 = DotNetIsolator.WasmApp.Helpers.Serialize(lambda.Target!);

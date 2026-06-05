@@ -3,18 +3,19 @@
 	<PropertyGroup>
 		<TargetFramework>netstandard2.0</TargetFramework>
 		<LangVersion>10.0</LangVersion>
+		<WasmAppTargetFramework>net10.0</WasmAppTargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<AllowUnsafeBlocks>True</AllowUnsafeBlocks>
 		<WasmAppProjectName>DotNetIsolator.WasmApp</WasmAppProjectName>
+		<WasmAppRuntimeIdentifier>wasi-wasm</WasmAppRuntimeIdentifier>
 		<BundledFilesDir>IsolatedRuntimeHost\</BundledFilesDir>
-		<BundledWasmAssembliesDir>$(BundledFilesDir)WasmAssemblies\</BundledWasmAssembliesDir>
 		<NoWarn>$(NoWarn);NU5100</NoWarn> <!-- We're bundling some .dlls as content, so don't warn about them not being in lib -->
 	</PropertyGroup>
 
 	<ItemGroup>
 		<PackageReference Include="MessagePack" Version="2.5.103" />
-		<PackageReference Include="Wasmtime" Version="9.0.3" />
+		<PackageReference Include="Wasmtime" Version="44.0.0" />
 		<PackageReference Include="Microsoft.Bcl.HashCode" Version="1.1.1" />
 		<PackageReference Include="System.Memory" Version="4.5.5" />
 	</ItemGroup>
@@ -34,7 +35,7 @@
 		  <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
 		  <SkipGetTargetFrameworkProperties>true</SkipGetTargetFrameworkProperties>
 		</ProjectReference>
-		<Content Include="..\$(WasmAppProjectName)\bin\$(Configuration)\net7.0\$(WasmAppProjectName).wasm">
+		<Content Include="..\$(WasmAppProjectName)\bin\$(Configuration)\$(WasmAppTargetFramework)\$(WasmAppRuntimeIdentifier)\AppBundle\$(WasmAppProjectName).wasm">
 			<Visible>false</Visible>
 			<Link>$(BundledFilesDir)%(Filename)%(Extension)</Link>
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -43,19 +44,5 @@
 			<PackagePath>contentFiles\any\any\$(BundledFilesDir)%(Filename)%(Extension)</PackagePath>
 		</Content>
 	</ItemGroup>
-	<Target Name="GetCopyWasiRuntimePackAssemblies" BeforeTargets="AssignTargetPaths">
-		<MSBuild Projects="..\$(WasmAppProjectName)\$(WasmAppProjectName).csproj" Targets="GetWasiRuntimePackAssemblies">
-			<Output TaskParameter="TargetOutputs" ItemName="WasiRuntimePackAssemblies" />
-		</MSBuild>
-		<ItemGroup>
-			<Content Include="@(WasiRuntimePackAssemblies)">
-				<Link>$(BundledWasmAssembliesDir)%(Filename)%(Extension)</Link>
-				<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-				<Pack>true</Pack>
-				<PackageCopyToOutput>true</PackageCopyToOutput>
-				<PackagePath>contentFiles\any\any\$(BundledWasmAssembliesDir)%(Filename)%(Extension)</PackagePath>
-			</Content>
-		</ItemGroup>
-	</Target>
 
 </Project>

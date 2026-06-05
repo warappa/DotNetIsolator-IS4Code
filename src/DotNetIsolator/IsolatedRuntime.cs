@@ -100,9 +100,10 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
         
         _shadowStack = new ShadowStack(_memory, _malloc, _free);
 
-        // _start is already called in preinitialization, so we can skip it now
-        // var startExport = _instance.GetAction("_start") ?? throw new InvalidOperationException("Couldn't find export '_start'");
-        // startExport.Invoke();
+        // Without Wizer preinitialization the .NET runtime is not started yet. It must run
+        // before any metadata lookups below.
+        var startExport = _instance.GetAction("_start") ?? throw new InvalidOperationException("Couldn't find export '_start'");
+        startExport.Invoke();
 
         var getObjectClass = _instance.GetFunction<int>("dotnetisolator_get_object_class")
             ?? throw new InvalidOperationException("Missing required export 'dotnetisolator_get_object_class'");
