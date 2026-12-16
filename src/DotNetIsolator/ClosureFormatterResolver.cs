@@ -76,7 +76,8 @@ internal sealed class ClosureFormatterResolver : IFormatterResolver
 
     /// <summary>
     /// Writes a field value. A polymorphic field with <paramref name="typed"/> is written as nil or
-    /// as <c>[type name, value]</c>, the value serialized as its runtime type; others by declared type.
+    /// as <c>[type name, value]</c>, the value serialized as its runtime type, with nil as the type
+    /// name if that is the declared type (the common case); others by declared type.
     /// </summary>
     internal static void WriteFieldValue(ref MessagePackWriter writer, Type declaredType, object? value, MessagePackSerializerOptions options, bool typed)
     {
@@ -92,7 +93,14 @@ internal sealed class ClosureFormatterResolver : IFormatterResolver
         {
             var runtimeType = value.GetType();
             writer.WriteArrayHeader(2);
-            writer.Write(GetTypeName(runtimeType));
+            if (runtimeType == declaredType)
+            {
+                writer.WriteNil();
+            }
+            else
+            {
+                writer.Write(GetTypeName(runtimeType));
+            }
             MessagePackSerializer.Serialize(runtimeType, ref writer, value, options);
         }
     }
@@ -104,7 +112,9 @@ internal sealed class ClosureFormatterResolver : IFormatterResolver
     /// Type.GetType understands it.
     /// </summary>
     internal static string GetTypeName(Type type)
-        => $"{GetNameWithoutAssembly(type)}, {GetAssemblyName(type)}";
+        => TypeNames.GetOrAdd(type, static t => $"{GetNameWithoutAssembly(t)}, {GetAssemblyName(t)}");
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, string> TypeNames = new();
 
     private static string GetNameWithoutAssembly(Type type)
     {

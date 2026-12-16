@@ -178,8 +178,10 @@ internal sealed class ClosureWriteBack
     /// <summary>A field value in the bytes the guest writes for it (see ClosureFormatterResolver.WriteFieldValue).</summary>
     private static byte[] SerializeAsGuest(Type declaredType, object? value)
         => ClosureFormatterResolver.IsPolymorphic(declaredType) && value is not null
-            // [type name, value by runtime type]: an object[] element is written by its runtime type.
-            ? MessagePackSerializer.Serialize<object?[]>(new[] { ClosureFormatterResolver.GetTypeName(value.GetType()), value }, WireOptions)
+            // [type name or nil, value by runtime type]: an object[] element is written by its runtime type.
+            ? MessagePackSerializer.Serialize<object?[]>(
+                new[] { value.GetType() == declaredType ? null : ClosureFormatterResolver.GetTypeName(value.GetType()), value },
+                WireOptions)
             : MessagePackSerializer.Serialize(declaredType, value, WireOptions);
 
     /// <summary>
@@ -253,7 +255,8 @@ internal sealed class ClosureWriteBack
             else
             {
                 valueReader.ReadArrayHeader();
-                var typeName = valueReader.ReadString() ?? "";
+                // nil: the value's type is the declared type.
+                var typeName = valueReader.ReadString() ?? ClosureFormatterResolver.GetTypeName(field.FieldType);
                 if (AcceptGuestType(typeName, field.FieldType, current, allowGuestType) is not { } accepted)
                 {
                     rejected.Add($"'{field.Name}' was assigned an instance of '{Truncate(typeName)}'");
