@@ -37,25 +37,28 @@ internal static class ClosureSerialization
 /// affected.
 /// </para>
 /// <para>
-/// Not written back (the host keeps its value):
+/// <c>this</c> is not written back: it is not a variable and cannot be assigned in C#.
+/// </para>
+/// <para>
+/// A polymorphic variable (declared as <see cref="object"/>, an interface or a non-sealed class)
+/// comes back with the runtime type of the guest's value. Instantiating a type the guest chooses
+/// is a deserialization risk, so the host only accepts:
 /// <list type="bullet">
-/// <item><c>this</c>: it is not a variable and cannot be assigned in C#.</item>
-/// <item>
-/// Variables whose declared type is <see cref="object"/>, an interface or an abstract class, and
-/// variables holding an instance of a type derived from their declared type. The host only
-/// instantiates the declared types it sees and accepts no type information from the guest (the
-/// same rule as for return values), so these values cannot be restored without losing data.
-/// </item>
+/// <item>the variable's declared type,</item>
+/// <item>the runtime type the variable held on the host (the guest can't introduce a new type),</item>
+/// <item>types allowed by <see cref="IsolatedRuntimeOptions.AllowGuestType"/>.</item>
 /// </list>
+/// A variable assigned any other type keeps its host value, and the call reports it (see
+/// <see cref="Apply"/>).
 /// </para>
 /// </summary>
 internal sealed class ClosureWriteBack
 {
     private static readonly ConcurrentDictionary<Type, ClosureWriteBack?> Cache = new();
 
-    // The guest serializes the closure with these (by declared type, no type information), and the
-    // host deserializes with them too. Snapshots use them as well so they compare byte for byte.
-    private static readonly MessagePackSerializerOptions WireOptions = ContractlessStandardResolverAllowPrivate.Options;
+    // The guest serializes the closure with these, and the host deserializes with them too.
+    // Snapshots use them as well so they compare byte for byte.
+    private static readonly MessagePackSerializerOptions WireOptions = ClosureFormatterResolver.WireOptions;
 
     private readonly Target[] _targets;
     private readonly Dictionary<string, int> _indexByName;
@@ -105,14 +108,7 @@ internal sealed class ClosureWriteBack
     }
 
     private static bool IsAssignableVariable(FieldInfo field)
-    {
-        if (field.Name == "<>4__this")
-        {
-            return false;
-        }
-        var type = field.FieldType;
-        return type != typeof(object) && !type.IsInterface && !type.IsAbstract;
-    }
+        => field.Name != "<>4__this";
 
     /// <summary>
     /// Whether a cached guest copy of this closure may be reused without a refresh when the host's
@@ -174,22 +170,35 @@ internal sealed class ClosureWriteBack
             var value = target.Field.GetValue(closure);
             values[i] = target.Outer is { } outer
                 ? value is null ? null : outer.Capture(value)
-                : MessagePackSerializer.Serialize(target.Field.FieldType, value, WireOptions);
+                : SerializeAsGuest(target.Field.FieldType, value);
         }
         return new Snapshot(values);
     }
+
+    /// <summary>A field value in the bytes the guest writes for it (see ClosureFormatterResolver.WriteFieldValue).</summary>
+    private static byte[] SerializeAsGuest(Type declaredType, object? value)
+        => ClosureFormatterResolver.IsPolymorphic(declaredType) && value is not null
+            // [type name, value by runtime type]: an object[] element is written by its runtime type.
+            ? MessagePackSerializer.Serialize<object?[]>(new[] { ClosureFormatterResolver.GetTypeName(value.GetType()), value }, WireOptions)
+            : MessagePackSerializer.Serialize(declaredType, value, WireOptions);
 
     /// <summary>
     /// Reads the guest's serialized closure and writes the variables the guest changed into
     /// <paramref name="closure"/>.
     /// </summary>
-    public void Apply(ReadOnlyMemory<byte> guestClosure, object closure, Snapshot before)
+    /// <returns>
+    /// The variables that were not written back because the guest assigned a type the host does
+    /// not accept; empty if all were written back.
+    /// </returns>
+    public IReadOnlyList<string> Apply(ReadOnlyMemory<byte> guestClosure, object closure, Snapshot before, Func<Type, bool>? allowGuestType)
     {
+        var rejected = new List<string>();
         var reader = new MessagePackReader(guestClosure);
-        Apply(ref reader, closure, before);
+        Apply(ref reader, closure, before, allowGuestType, rejected);
+        return rejected;
     }
 
-    private void Apply(ref MessagePackReader reader, object closure, Snapshot before)
+    private void Apply(ref MessagePackReader reader, object closure, Snapshot before, Func<Type, bool>? allowGuestType, List<string> rejected)
     {
         if (reader.TryReadNil())
         {
@@ -218,7 +227,7 @@ internal sealed class ClosureWriteBack
                 }
                 else
                 {
-                    outer.Apply(ref reader, current, outerBefore);
+                    outer.Apply(ref reader, current, outerBefore, allowGuestType, rejected);
                 }
                 continue;
             }
@@ -229,16 +238,64 @@ internal sealed class ClosureWriteBack
                 // Unchanged by the guest.
                 continue;
             }
-            if (current is not null && current.GetType() != field.FieldType && !field.FieldType.IsValueType)
-            {
-                // Holds a derived type; deserializing as the declared type would lose data.
-                continue;
-            }
 
             var valueReader = new MessagePackReader(guestValue);
-            field.SetValue(closure, MessagePackSerializer.Deserialize(field.FieldType, ref valueReader, WireOptions));
+            Type valueType;
+            if (!ClosureFormatterResolver.IsPolymorphic(field.FieldType))
+            {
+                valueType = field.FieldType;
+            }
+            else if (valueReader.TryReadNil())
+            {
+                field.SetValue(closure, null);
+                continue;
+            }
+            else
+            {
+                valueReader.ReadArrayHeader();
+                var typeName = valueReader.ReadString() ?? "";
+                if (AcceptGuestType(typeName, field.FieldType, current, allowGuestType) is not { } accepted)
+                {
+                    rejected.Add($"'{field.Name}' was assigned an instance of '{Truncate(typeName)}'");
+                    continue;
+                }
+                valueType = accepted;
+            }
+
+            field.SetValue(closure, MessagePackSerializer.Deserialize(valueType, ref valueReader, WireOptions));
         }
     }
+
+    /// <summary>The type to deserialize a polymorphic variable's guest value as, or null if not accepted.</summary>
+    private static Type? AcceptGuestType(string typeName, Type declaredType, object? hostValue, Func<Type, bool>? allowGuestType)
+    {
+        if (!declaredType.IsAbstract && !declaredType.IsInterface && typeName == ClosureFormatterResolver.GetTypeName(declaredType))
+        {
+            return declaredType;
+        }
+        if (hostValue is not null && typeName == ClosureFormatterResolver.GetTypeName(hostValue.GetType()))
+        {
+            return hostValue.GetType();
+        }
+        if (allowGuestType is null)
+        {
+            return null;
+        }
+
+        // Only resolves types of assemblies already loaded in the host; nothing gets loaded.
+        var type = Type.GetType(typeName, FindLoadedAssembly, typeResolver: null, throwOnError: false);
+        return type is not null && !type.IsAbstract && !type.IsInterface && declaredType.IsAssignableFrom(type) && allowGuestType(type)
+            ? type
+            : null;
+    }
+
+    private static Assembly? FindLoadedAssembly(AssemblyName name)
+        => name.Name == "System.Private.CoreLib"
+            ? typeof(object).Assembly
+            : AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(assembly => assembly.GetName().Name == name.Name);
+
+    private static string Truncate(string text)
+        => text.Length <= 200 ? text : text.Substring(0, 200) + "…";
 
     private static bool SequenceEqual(ReadOnlySequence<byte> sequence, byte[] bytes)
         => sequence.IsSingleSegment

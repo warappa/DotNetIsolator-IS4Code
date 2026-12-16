@@ -20,7 +20,14 @@ namespace DotNetIsolator;
 /// </summary>
 internal sealed class ClosureFormatterResolver : IFormatterResolver
 {
-    public static readonly ClosureFormatterResolver Instance = new();
+    /// <summary>For closures sent from the host into the guest: every field by its declared type.</summary>
+    public static readonly ClosureFormatterResolver Instance = new(typedPolymorphicFields: false);
+
+    /// <summary>
+    /// For closures sent from the guest back to the host: polymorphic fields carry their runtime
+    /// type (see <see cref="WriteFieldValue"/>), so the host can check it before instantiating anything.
+    /// </summary>
+    public static readonly ClosureFormatterResolver WriteBack = new(typedPolymorphicFields: true);
 
     /// <summary>
     /// The options the guest serializes results with, including a closure sent back for write-back.
@@ -28,13 +35,17 @@ internal sealed class ClosureFormatterResolver : IFormatterResolver
     /// </summary>
     public static readonly MessagePackSerializerOptions WireOptions =
         ContractlessStandardResolverAllowPrivate.Options.WithResolver(
-            CompositeResolver.Create(Instance, ContractlessStandardResolverAllowPrivate.Instance));
+            CompositeResolver.Create(WriteBack, ContractlessStandardResolverAllowPrivate.Instance));
 
-    private ClosureFormatterResolver()
+    private readonly bool _typedPolymorphicFields;
+
+    private ClosureFormatterResolver(bool typedPolymorphicFields)
     {
+        _typedPolymorphicFields = typedPolymorphicFields;
     }
 
-    public IMessagePackFormatter<T>? GetFormatter<T>() => FormatterCache<T>.Formatter;
+    public IMessagePackFormatter<T>? GetFormatter<T>()
+        => _typedPolymorphicFields ? TypedFormatterCache<T>.Formatter : FormatterCache<T>.Formatter;
 
     // Nested scopes chain closures, but never this deep. MessagePack doesn't detect cycles, so a
     // closure that (indirectly) captures itself would otherwise overflow the stack and kill the process.
@@ -47,8 +58,74 @@ internal sealed class ClosureFormatterResolver : IFormatterResolver
     private static class FormatterCache<T>
     {
         public static readonly IMessagePackFormatter<T>? Formatter =
-            IsCompilerGeneratedClosure(typeof(T)) ? new ClosureFormatter<T>() : null;
+            IsCompilerGeneratedClosure(typeof(T)) ? new ClosureFormatter<T>(typedPolymorphicFields: false) : null;
     }
+
+    private static class TypedFormatterCache<T>
+    {
+        public static readonly IMessagePackFormatter<T>? Formatter =
+            IsCompilerGeneratedClosure(typeof(T)) ? new ClosureFormatter<T>(typedPolymorphicFields: true) : null;
+    }
+
+    /// <summary>
+    /// Whether a variable of this declared type can hold instances of other types (object,
+    /// interfaces, abstract and other non-sealed classes). Closure classes are sealed.
+    /// </summary>
+    internal static bool IsPolymorphic(Type declaredType)
+        => !declaredType.IsValueType && !declaredType.IsSealed;
+
+    /// <summary>
+    /// Writes a field value. A polymorphic field with <paramref name="typed"/> is written as nil or
+    /// as <c>[type name, value]</c>, the value serialized as its runtime type; others by declared type.
+    /// </summary>
+    internal static void WriteFieldValue(ref MessagePackWriter writer, Type declaredType, object? value, MessagePackSerializerOptions options, bool typed)
+    {
+        if (!typed || !IsPolymorphic(declaredType))
+        {
+            MessagePackSerializer.Serialize(declaredType, ref writer, value, options);
+        }
+        else if (value is null)
+        {
+            writer.WriteNil();
+        }
+        else
+        {
+            var runtimeType = value.GetType();
+            writer.WriteArrayHeader(2);
+            writer.Write(GetTypeName(runtimeType));
+            MessagePackSerializer.Serialize(runtimeType, ref writer, value, options);
+        }
+    }
+
+    /// <summary>
+    /// An assembly-qualified type name without versions, so host and guest produce the same name
+    /// even when they run on different .NET versions, e.g.
+    /// <c>System.Collections.Generic.List`1[[System.Int32, System.Private.CoreLib]], System.Private.CoreLib</c>.
+    /// Type.GetType understands it.
+    /// </summary>
+    internal static string GetTypeName(Type type)
+        => $"{GetNameWithoutAssembly(type)}, {GetAssemblyName(type)}";
+
+    private static string GetNameWithoutAssembly(Type type)
+    {
+        if (type.IsArray)
+        {
+            var elementType = type.GetElementType()!;
+            var rank = type.GetArrayRank();
+            var isVector = type == elementType.MakeArrayType();
+            return GetNameWithoutAssembly(elementType) + (isVector ? "[]" : "[" + new string(',', rank - 1) + "]");
+        }
+        if (type.IsGenericType && !type.IsGenericTypeDefinition)
+        {
+            var arguments = type.GetGenericArguments().Select(argument => "[" + GetTypeName(argument) + "]");
+            return GetNameWithoutAssembly(type.GetGenericTypeDefinition()) + "[" + string.Join(",", arguments) + "]";
+        }
+        return type.FullName ?? type.Name;
+    }
+
+    private static string GetAssemblyName(Type type)
+        // The core library is "mscorlib" on .NET Framework; both sides must agree on one name.
+        => type.Assembly == typeof(object).Assembly ? "System.Private.CoreLib" : type.Assembly.GetName().Name!;
 
     internal static bool IsCompilerGeneratedClosure(Type type)
         => type.IsClass
@@ -74,6 +151,13 @@ internal sealed class ClosureFormatterResolver : IFormatterResolver
 /// </summary>
 internal sealed class ClosureFormatter<T> : IMessagePackFormatter<T>
 {
+    private readonly bool _typedPolymorphicFields;
+
+    public ClosureFormatter(bool typedPolymorphicFields)
+    {
+        _typedPolymorphicFields = typedPolymorphicFields;
+    }
+
     private readonly FieldInfo[] _fields = ClosureFormatterResolver.GetStateFields(typeof(T));
 
     public void Serialize(ref MessagePackWriter writer, T value, MessagePackSerializerOptions options)
@@ -98,7 +182,7 @@ internal sealed class ClosureFormatter<T> : IMessagePackFormatter<T>
             foreach (var field in _fields)
             {
                 writer.Write(field.Name);
-                MessagePackSerializer.Serialize(field.FieldType, ref writer, field.GetValue(value), options);
+                ClosureFormatterResolver.WriteFieldValue(ref writer, field.FieldType, field.GetValue(value), options, _typedPolymorphicFields);
             }
         }
         finally

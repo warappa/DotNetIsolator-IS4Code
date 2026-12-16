@@ -171,12 +171,95 @@ public class LambdaInvocationTest : IDisposable
     }
 
     [Fact]
-    public void InterfaceTypedVariableIsNotWrittenBack()
+    public void InterfaceTypedVariableIsWrittenBack()
     {
-        // The host only instantiates declared types and accepts no type information from the guest.
         IList<int> list = new List<int>();
         _runtime.Invoke(() => list.Add(1));
-        Assert.Empty(list);
+
+        Assert.IsType<List<int>>(list);
+        Assert.Equal(new[] { 1 }, list);
+    }
+
+    [Fact]
+    public void ObjectTypedVariableKeepsItsRuntimeType()
+    {
+        object number = 5;
+        _runtime.Invoke(() => { number = (int)number + 1; });
+
+        // Without type information this would come back as a byte.
+        Assert.IsType<int>(number);
+        Assert.Equal(6, number);
+    }
+
+    [Fact]
+    public void VariableHoldingDerivedTypeIsWrittenBack()
+    {
+        Animal animal = new Dog { Name = "Rex" };
+        _runtime.Invoke(() => { animal.Name = "Max"; });
+
+        var dog = Assert.IsType<Dog>(animal);
+        Assert.Equal("Max", dog.Name);
+    }
+
+    [Fact]
+    public void VariableOfDeclaredTypeIsWrittenBackEvenIfNullOnHost()
+    {
+        List<int>? list = null;
+        _runtime.Invoke(() => { list = new List<int> { 1 }; });
+
+        Assert.Equal(new[] { 1 }, list);
+    }
+
+    [Fact]
+    public void VariableSetToNullIsWrittenBack()
+    {
+        Animal? animal = new Dog();
+        _runtime.Invoke(() => { animal = null; });
+
+        Assert.Null(animal);
+    }
+
+    [Fact]
+    public void NewTypeAssignedInGuestIsRejectedByDefault()
+    {
+        // No Assert.Throws(() => ...): that lambda would share the closure and capture the runtime.
+        var runtime = _runtime;
+        Animal animal = new Dog { Name = "Rex" };
+        var otherVariable = 0;
+        IsolatedException? caught = null;
+        try
+        {
+            runtime.Invoke(() =>
+            {
+                animal = new Cat { Name = "Tom" };
+                otherVariable = 1;
+            });
+        }
+        catch (IsolatedException ex)
+        {
+            caught = ex;
+        }
+
+        Assert.NotNull(caught);
+        Assert.Contains("'animal'", caught!.Message);
+        Assert.Contains("+Cat", caught.Message);
+        // The rejected variable keeps its host value; the others are written back.
+        Assert.IsType<Dog>(animal);
+        Assert.Equal(1, otherVariable);
+    }
+
+    [Fact]
+    public void NewTypeAssignedInGuestIsAcceptedIfAllowed()
+    {
+        using var runtime = new IsolatedRuntime(SharedHost.Instance, new IsolatedRuntimeOptions
+        {
+            AllowGuestType = type => type == typeof(Cat),
+        });
+        Animal animal = new Dog { Name = "Rex" };
+        runtime.Invoke(() => { animal = new Cat { Name = "Tom" }; });
+
+        var cat = Assert.IsType<Cat>(animal);
+        Assert.Equal("Tom", cat.Name);
     }
 
     [Fact]
@@ -247,6 +330,19 @@ public class LambdaInvocationTest : IDisposable
         Assert.Equal(1, _runtime.Invoke(FirstLambdaHolder.Get()));
         Assert.Equal(2, _runtime.Invoke(SecondLambdaHolder.Get()));
         Assert.Equal(3, _runtime.Invoke(SecondLambdaHolder.Nested.Get()));
+    }
+
+    private abstract class Animal
+    {
+        public string? Name { get; set; }
+    }
+
+    private class Dog : Animal
+    {
+    }
+
+    private class Cat : Animal
+    {
     }
 
     /// <summary>State that lives in the guest across calls (each runtime has its own statics).</summary>

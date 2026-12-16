@@ -52,6 +52,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     // is collected, the copy's finalizer queues its release (see ReleaseGCHandleLater).
     private readonly ConditionalWeakTable<object, CachedGuestTarget> _delegateTargetCache = new();
     private IsolatedMethod? _refreshClosureMethod;
+    private readonly IsolatedRuntimeOptions _options;
     private bool _isDisposed;
 
     public IsolatedClass ObjectClass { get; }
@@ -59,8 +60,9 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     public IsolatedMethod EqualsMethod { get; }
     public IsolatedMethod ReferenceEqualsMethod { get; }
 
-    public IsolatedRuntime(IsolatedRuntimeHost host)
+    public IsolatedRuntime(IsolatedRuntimeHost host, IsolatedRuntimeOptions? options = null)
     {
+        _options = options ?? new IsolatedRuntimeOptions();
         var store = new Store(host.Engine);
         store.SetWasiConfiguration(host.WasiConfigurationOrDefault);
         store.SetData(this);
@@ -582,14 +584,22 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
             }
             catch (IsolatedException) when (writeBack is not null)
             {
-                // Like a normal lambda, assignments made before the exception stay visible.
+                // Like a normal lambda, assignments made before the exception stay visible. The
+                // guest's exception is what the caller needs to see, not rejected variables.
                 WriteBack(writeBack, guestTarget, hostTarget, before!, cached);
                 throw;
             }
 
             if (writeBack is not null)
             {
-                WriteBack(writeBack, guestTarget, hostTarget, before!, cached);
+                var rejected = WriteBack(writeBack, guestTarget, hostTarget, before!, cached);
+                if (rejected.Count != 0)
+                {
+                    throw new IsolatedException(
+                        "The lambda ran, but captured variables were not written back because the guest assigned " +
+                        $"types the host does not accept: {string.Join("; ", rejected)}. " +
+                        $"Allow types with {nameof(IsolatedRuntimeOptions)}.{nameof(IsolatedRuntimeOptions.AllowGuestType)}.");
+                }
             }
             return result;
         }
@@ -704,17 +714,17 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
             return true;
         });
 
-    private void WriteBack(ClosureWriteBack writeBack, IsolatedObject guestTarget, object hostTarget, ClosureWriteBack.Snapshot before, CachedGuestTarget? cached)
+    private IReadOnlyList<string> WriteBack(ClosureWriteBack writeBack, IsolatedObject guestTarget, object hostTarget, ClosureWriteBack.Snapshot before, CachedGuestTarget? cached)
     {
         // Method pointer 0 makes the guest serialize the instance itself.
-        InvokeMethod(0, guestTarget, default, bytes =>
+        return InvokeMethod(0, guestTarget, default, bytes =>
         {
-            writeBack.Apply(bytes, hostTarget, before);
+            var rejected = writeBack.Apply(bytes, hostTarget, before, _options.AllowGuestType);
             if (cached is not null && writeBack.CanSkipRefresh)
             {
                 cached.SyncedState = bytes.ToArray();
             }
-            return true;
+            return rejected;
         });
     }
 
