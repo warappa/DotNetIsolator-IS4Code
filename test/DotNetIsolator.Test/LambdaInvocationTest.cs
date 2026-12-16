@@ -46,6 +46,44 @@ public class LambdaInvocationTest : IDisposable
     }
 
     [Fact]
+    public void CanInvokeFuncWithParameter()
+    {
+        Assert.Equal(42, _runtime.Invoke(static (int x) => x * 2, 21));
+    }
+
+    [Fact]
+    public void CanInvokeFuncWithFiveParameters()
+    {
+        Assert.Equal("1|True|c|4.5|e", _runtime.Invoke(
+            static (int a, bool b, char c, double d, string e) => $"{a}|{b}|{c}|{d.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{e}",
+            1, true, 'c', 4.5, "e"));
+    }
+
+    [Fact]
+    public void CanInvokeActionWithParametersAndCapturedVariable()
+    {
+        var sum = 0;
+        _runtime.Invoke((int a, int b) => { sum = a + b; }, 2, 3);
+        Assert.Equal(5, sum);
+    }
+
+    [Fact]
+    public void CanInvokeFuncWithParameterAndCapturedVariable()
+    {
+        var factor = 3;
+        Assert.Equal(12, _runtime.Invoke((int x) => x * factor, 4));
+    }
+
+    [Fact]
+    public void ParametersArePassedByValue()
+    {
+        // Like any argument, the list is copied into the guest; the guest's changes stay there.
+        var list = new List<int>();
+        _runtime.Invoke(static (List<int> l) => l.Add(1), list);
+        Assert.Empty(list);
+    }
+
+    [Fact]
     public void CanInvokeLambda_CapturingOuterLocal_InLoop()
     {
         // The closure is created once, outside the loop, so the compiler caches the lambda's

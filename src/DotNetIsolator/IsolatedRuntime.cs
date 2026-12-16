@@ -582,17 +582,44 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     // sees their current values, and their values after the call are written back to the host
     // (see ClosureWriteBack for the exact rules).
 
+    // Parameters are copied into the guest for each call, like by-value parameters: changes the
+    // lambda makes to them are not visible to the caller.
+
     public void Invoke(Action action)
         => InvokeDelegate(action, static (method, target) => { method.InvokeVoid(target); return true; });
 
     public void Invoke<T0>(Action<T0> action, T0 param0)
         => InvokeDelegate(action, (method, target) => { method.InvokeVoid(target, param0); return true; });
 
+    public void Invoke<T0, T1>(Action<T0, T1> action, T0 param0, T1 param1)
+        => InvokeDelegate(action, (method, target) => { method.InvokeVoid(target, param0, param1); return true; });
+
+    public void Invoke<T0, T1, T2>(Action<T0, T1, T2> action, T0 param0, T1 param1, T2 param2)
+        => InvokeDelegate(action, (method, target) => { method.InvokeVoid(target, param0, param1, param2); return true; });
+
+    public void Invoke<T0, T1, T2, T3>(Action<T0, T1, T2, T3> action, T0 param0, T1 param1, T2 param2, T3 param3)
+        => InvokeDelegate(action, (method, target) => { method.InvokeVoid(target, param0, param1, param2, param3); return true; });
+
+    public void Invoke<T0, T1, T2, T3, T4>(Action<T0, T1, T2, T3, T4> action, T0 param0, T1 param1, T2 param2, T3 param3, T4 param4)
+        => InvokeDelegate(action, (method, target) => { method.InvokeVoid(target, param0, param1, param2, param3, param4); return true; });
+
     public TRes Invoke<TRes>(Func<TRes> func)
         => InvokeDelegate(func, static (method, target) => method.Invoke<TRes>(target));
 
-    public TRes Invoke<T0, TRes>(Func<TRes> func, T0 param0)
+    public TRes Invoke<T0, TRes>(Func<T0, TRes> func, T0 param0)
         => InvokeDelegate(func, (method, target) => method.Invoke<T0, TRes>(target, param0));
+
+    public TRes Invoke<T0, T1, TRes>(Func<T0, T1, TRes> func, T0 param0, T1 param1)
+        => InvokeDelegate(func, (method, target) => method.Invoke<T0, T1, TRes>(target, param0, param1));
+
+    public TRes Invoke<T0, T1, T2, TRes>(Func<T0, T1, T2, TRes> func, T0 param0, T1 param1, T2 param2)
+        => InvokeDelegate(func, (method, target) => method.Invoke<T0, T1, T2, TRes>(target, param0, param1, param2));
+
+    public TRes Invoke<T0, T1, T2, T3, TRes>(Func<T0, T1, T2, T3, TRes> func, T0 param0, T1 param1, T2 param2, T3 param3)
+        => InvokeDelegate(func, (method, target) => method.Invoke<T0, T1, T2, T3, TRes>(target, param0, param1, param2, param3));
+
+    public TRes Invoke<T0, T1, T2, T3, T4, TRes>(Func<T0, T1, T2, T3, T4, TRes> func, T0 param0, T1 param1, T2 param2, T3 param3, T4 param4)
+        => InvokeDelegate(func, (method, target) => method.Invoke<T0, T1, T2, T3, T4, TRes>(target, param0, param1, param2, param3, param4));
 
     private TRes InvokeDelegate<TRes>(Delegate @delegate, Func<IsolatedMethod, IsolatedObject?, TRes> invoke)
     {
