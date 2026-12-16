@@ -44,7 +44,6 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     private readonly ConcurrentDictionary<(int MonoClass, string MethodName, int NumArgs), IsolatedMethod> _methodLookupCache = new();
     private readonly ConcurrentDictionary<(string AssemblyName, string MethodDesc, bool MatchNamespace), IsolatedMethod> _globalMethodLookupCache = new();
     private readonly ConcurrentDictionary<(int MonoClass, string MethodDesc, bool MatchNamespace), IsolatedMethod> _methodDescLookupCache = new();
-    private readonly ConditionalWeakTable<object, IsolatedObject> _delegateTargetCache = new();
     private readonly ShadowStack _shadowStack;
     private readonly Dictionary<string, Delegate> _registeredCallbacks = new();
     private bool _isDisposed;
@@ -176,7 +175,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     public IsolatedObject CopyObject<T>(T value)
     {
         using var allocator = GetAllocator();
-        MessagePackSerializer.Typeless.Serialize(allocator, value);
+        MessagePackSerializer.Typeless.Serialize(allocator, value, ClosureSerialization.Options);
         var serializedBytesAddress = allocator.Release();
         try
         {
@@ -323,7 +322,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     }
 
     // Internal because you only need to call it via IsolatedMethod
-    internal TRes InvokeMethod<TRes>(int monoMethodPtr, IsolatedObject? instance, ReadOnlySpan<int> argAddresses)
+    internal TRes InvokeMethod<TRes>(int monoMethodPtr, IsolatedObject? instance, ReadOnlySpan<int> argAddresses, Func<ReadOnlyMemory<byte>, TRes>? readResult = null)
     {
         // Prepare an Invocation struct within guest memory
         var len = Unsafe.SizeOf<Invocation>();
@@ -366,6 +365,11 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
 
                     try
                     {
+                        if (readResult is not null)
+                        {
+                            return readResult(resultBytes);
+                        }
+
                         // Note that we don't deserialize using MessagePackSerializer.Typeless because we don't want the guest code
                         // to be able to make the host instantiate arbitrary types. The host will only instantiate the types statically
                         // defined by the type graph of TRes.
@@ -514,40 +518,62 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
         return _memory.GetSpan(ptr, size);
     }
 
+    // Delegates run in the guest like normal lambdas with respect to captured variables: the guest
+    // sees their current values, and their values after the call are written back to the host
+    // (see ClosureWriteBack for the exact rules).
+
     public void Invoke(Action action)
-    {
-        using var target = GetDelegateTarget(action);
-        LookupDelegateMethod(action).InvokeVoid(target);
-    }
+        => InvokeDelegate(action, static (method, target) => { method.InvokeVoid(target); return true; });
 
     public void Invoke<T0>(Action<T0> action, T0 param0)
-    {
-        using var target = GetDelegateTarget(action);
-        LookupDelegateMethod(action).InvokeVoid(target, param0);
-    }
+        => InvokeDelegate(action, (method, target) => { method.InvokeVoid(target, param0); return true; });
 
     public TRes Invoke<TRes>(Func<TRes> func)
-    {
-        using var target = GetDelegateTarget(func);
-        return LookupDelegateMethod(func).Invoke<TRes>(target);
-    }
+        => InvokeDelegate(func, static (method, target) => method.Invoke<TRes>(target));
 
     public TRes Invoke<T0, TRes>(Func<TRes> func, T0 param0)
+        => InvokeDelegate(func, (method, target) => method.Invoke<T0, TRes>(target, param0));
+
+    private TRes InvokeDelegate<TRes>(Delegate @delegate, Func<IsolatedMethod, IsolatedObject?, TRes> invoke)
     {
-        using var target = GetDelegateTarget(func);
-        return LookupDelegateMethod(func).Invoke<T0, TRes>(target, param0);
+        var method = LookupDelegateMethod(@delegate);
+        var hostTarget = @delegate.Target;
+        if (hostTarget is null)
+        {
+            return invoke(method, null);
+        }
+
+        // A fresh copy per call: the guest must see the captured variables' current values.
+        using var guestTarget = CopyObject(hostTarget);
+        var writeBack = ClosureWriteBack.For(hostTarget.GetType());
+        var before = writeBack?.Capture(hostTarget);
+        TRes result;
+        try
+        {
+            result = invoke(method, guestTarget);
+        }
+        catch (IsolatedException) when (writeBack is not null)
+        {
+            // Like a normal lambda, assignments made before the exception stay visible.
+            WriteBack(writeBack, guestTarget, hostTarget, before!);
+            throw;
+        }
+
+        if (writeBack is not null)
+        {
+            WriteBack(writeBack, guestTarget, hostTarget, before!);
+        }
+        return result;
     }
 
-    private IsolatedObject? GetDelegateTarget(Delegate @delegate)
+    private void WriteBack(ClosureWriteBack writeBack, IsolatedObject guestTarget, object hostTarget, ClosureWriteBack.Snapshot before)
     {
-        // TODO: Find a way of not serializing value.Target if it doesn't contain any fields we care about serializing
-        // This makes invoking static lambdas vastly faster. It's not clear to me why the target is nonnull in these cases anyway.
-        var target = @delegate.Target;
-        if (target == null)
+        // Method pointer 0 makes the guest serialize the instance itself.
+        InvokeMethod(0, guestTarget, default, bytes =>
         {
-            return null;
-        }
-        return _delegateTargetCache.GetValue(target, CopyObject<object>);
+            writeBack.Apply(bytes, hostTarget, before);
+            return true;
+        });
     }
 
     private IsolatedMethod LookupDelegateMethod(Delegate @delegate)

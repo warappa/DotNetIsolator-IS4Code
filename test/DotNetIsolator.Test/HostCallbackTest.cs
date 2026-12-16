@@ -114,6 +114,25 @@ public class HostCallbackTest : IDisposable
         Assert.DoesNotContain("secret", message); // I know this is implied by the other assertion, but let's be really clear
     }
 
+    [Fact]
+    public void CallbackChangesToCapturedVariablesSurviveWriteBack()
+    {
+        // Both lambdas share one closure. The guest doesn't change "counter", so the value the
+        // callback set during the call must not be overwritten with the guest's stale copy.
+        var counter = 0;
+        var guestValue = 0;
+        _runtime.RegisterCallback("increment", () => counter++);
+        _runtime.Invoke(() =>
+        {
+            DotNetIsolatorHost.Invoke("increment");
+            DotNetIsolatorHost.Invoke("increment");
+            guestValue = 42;
+        });
+
+        Assert.Equal(2, counter);
+        Assert.Equal(42, guestValue);
+    }
+
     public void Dispose()
     {
         ((IDisposable)_runtime).Dispose();

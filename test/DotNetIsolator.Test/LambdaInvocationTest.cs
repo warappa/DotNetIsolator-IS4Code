@@ -1,5 +1,6 @@
 ﻿using DotNetIsolator.Test;
 using System.Runtime.InteropServices;
+using MessagePack;
 using Xunit;
 
 namespace DotNetIsolator;
@@ -42,6 +43,132 @@ public class LambdaInvocationTest : IDisposable
 
         Assert.Equal(expectedResult,
             _runtime.Invoke(() => $"[intVal={intVal}][boolVal={boolVal}][complexVal={complexVal}][arch={RuntimeInformation.OSArchitecture}]"));
+    }
+
+    [Fact]
+    public void CanInvokeLambda_CapturingOuterLocal_InLoop()
+    {
+        // The closure is created once, outside the loop, so the compiler caches the lambda's
+        // delegate in a field of the closure (<>9__N). That field must not be serialized.
+        var capturedValue = 123;
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal(124, _runtime.Invoke(() => capturedValue + 1));
+        }
+    }
+
+    [Fact]
+    public void CanInvokeLambda_CapturingFromNestedScopes_InLoop()
+    {
+        // Two closure classes: the inner one references the outer one (CS$<>8__locals),
+        // and the delegate cache field sits on the inner one.
+        var outerValue = 100;
+        for (var i = 0; i < 3; i++)
+        {
+            var innerValue = i;
+            for (var j = 0; j < 2; j++)
+            {
+                Assert.Equal(100 + i, _runtime.Invoke(() => outerValue + innerValue));
+            }
+        }
+    }
+
+    [Fact]
+    public void CapturedVariableIsWrittenBack()
+    {
+        var j = 0;
+        for (var i = 0; i < 3; i++)
+        {
+            _runtime.Invoke(() => { j++; });
+        }
+        Assert.Equal(3, j);
+    }
+
+    [Fact]
+    public void SameDelegateSeesCurrentHostValues()
+    {
+        var limit = 10;
+        Func<int> read = () => limit;
+        Assert.Equal(10, _runtime.Invoke(read));
+        limit = 20;
+        Assert.Equal(20, _runtime.Invoke(read));
+    }
+
+    [Fact]
+    public void CapturedVariablesOfNestedScopesAreWrittenBack()
+    {
+        var outer = 0;
+        for (var i = 0; i < 3; i++)
+        {
+            var inner = 0;
+            _runtime.Invoke(() => { outer++; inner += 10; });
+            Assert.Equal(10, inner);
+        }
+        Assert.Equal(3, outer);
+    }
+
+    [Fact]
+    public void WriteBackHappensBeforeExceptionPropagates()
+    {
+        // No Assert.Throws(() => ...): that lambda would capture "this" (for _runtime) into the
+        // same closure as j, and the test class can't be copied into the guest.
+        var runtime = _runtime;
+        var j = 0;
+        IsolatedException? caught = null;
+        try
+        {
+            runtime.Invoke(() =>
+            {
+                j = 5;
+                throw new InvalidOperationException("after assignment");
+            });
+        }
+        catch (IsolatedException ex)
+        {
+            caught = ex;
+        }
+        Assert.NotNull(caught);
+        Assert.Equal(5, j);
+    }
+
+    [Fact]
+    public void CapturedObjectVariableReceivesGuestCopy()
+    {
+        var list = new List<int> { 1 };
+        var alias = list;
+        _runtime.Invoke(() => list.Add(2));
+
+        Assert.Equal(new[] { 1, 2 }, list);
+        // The variable was assigned the guest's copy; other references keep the original object.
+        Assert.Equal(new[] { 1 }, alias);
+    }
+
+    [Fact]
+    public void InterfaceTypedVariableIsNotWrittenBack()
+    {
+        // The host only instantiates declared types and accepts no type information from the guest.
+        IList<int> list = new List<int>();
+        _runtime.Invoke(() => list.Add(1));
+        Assert.Empty(list);
+    }
+
+    [Fact]
+    public void ClosureCapturingItselfFailsClearly()
+    {
+        // A cycle through the closure: must be an exception, not a stack overflow that kills the process.
+        object? self = null;
+        Action action = () => { _ = self; };
+        self = action.Target;
+        Assert.ThrowsAny<MessagePackSerializationException>(() => _runtime.Invoke(action));
+    }
+
+    [Fact]
+    public void CapturedDelegateIsStillRejected()
+    {
+        // A delegate the user deliberately captures is real state that can't be copied into
+        // the sandbox, so it must still fail clearly rather than being silently dropped.
+        Func<int> capturedDelegate = () => 1;
+        Assert.ThrowsAny<MessagePackSerializationException>(() => _runtime.Invoke(() => capturedDelegate()));
     }
 
     public void Dispose()

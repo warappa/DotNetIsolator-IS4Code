@@ -19,6 +19,11 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<!-- Shared with the host, so closures have the same wire format in both directions -->
+		<Compile Include="..\DotNetIsolator\ClosureFormatterResolver.cs" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<WasiAfterRuntimeLoadedDeclarations Include="void dotnetisolator_add_assembly_search_hook()%3B" />
 		<WasiAfterRuntimeLoadedDeclarations Include="void dotnetisolator_add_host_callback_internal_calls()%3B" />
 		<WasiAfterRuntimeLoadedCalls Include="dotnetisolator_add_assembly_search_hook()%3B" />

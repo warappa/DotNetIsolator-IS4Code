@@ -50,7 +50,7 @@ public class IsolatedMethod : IsolatedMember, IEquatable<IsolatedMethod>
         }
         // We might also want to special-case some basic known parameter types and skip MessagePack
         // for them, instead using ShadowStack and the raw bytes
-        MessagePackSerializer.Typeless.Serialize(allocator, value);
+        MessagePackSerializer.Typeless.Serialize(allocator, value, ClosureSerialization.Options);
         return allocator.Release();
     }
 
