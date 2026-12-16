@@ -47,6 +47,11 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     private readonly ConcurrentDictionary<(int MonoClass, string MethodDesc, bool MatchNamespace), IsolatedMethod> _methodDescLookupCache = new();
     private readonly ShadowStack _shadowStack;
     private readonly Dictionary<string, Delegate> _registeredCallbacks = new();
+    private readonly ConcurrentQueue<int> _pendingGCHandleReleases = new();
+    // Guest copies of delegate targets, kept as long as the host target lives. When the host target
+    // is collected, the copy's finalizer queues its release (see ReleaseGCHandleLater).
+    private readonly ConditionalWeakTable<object, IsolatedObject> _delegateTargetCache = new();
+    private IsolatedMethod? _refreshClosureMethod;
     private bool _isDisposed;
 
     public IsolatedClass ObjectClass { get; }
@@ -175,6 +180,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
 
     public IsolatedObject CopyObject<T>(T value)
     {
+        ReleasePendingGCHandles();
         using var allocator = GetAllocator();
         MessagePackSerializer.Typeless.Serialize(allocator, value, ClosureSerialization.Options);
         var serializedBytesAddress = allocator.Release();
@@ -327,6 +333,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     {
         // Prepare an Invocation struct within guest memory
         var len = Unsafe.SizeOf<Invocation>();
+        ReleasePendingGCHandles();
         var wasmPtr = _malloc(len); // Freed below
         try
         {
@@ -474,6 +481,25 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     {
         if (!_isDisposed)
         {
+            ReleasePendingGCHandles();
+            _releaseObject(guestGCHandle);
+        }
+    }
+
+    /// <summary>Releases a guest object from a thread that must not enter the guest (a finalizer).</summary>
+    internal void ReleaseGCHandleLater(int guestGCHandle)
+    {
+        if (!_isDisposed)
+        {
+            _pendingGCHandleReleases.Enqueue(guestGCHandle);
+        }
+    }
+
+    /// <summary>Releases the guest objects queued by finalizers. Called on the thread using the runtime.</summary>
+    private void ReleasePendingGCHandles()
+    {
+        while (_pendingGCHandleReleases.TryDequeue(out var guestGCHandle))
+        {
             _releaseObject(guestGCHandle);
         }
     }
@@ -544,28 +570,95 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
             return invoke(method, null);
         }
 
-        // A fresh copy per call: the guest must see the captured variables' current values.
-        using var guestTarget = CopyObject(hostTarget);
         var writeBack = ClosureWriteBack.For(hostTarget.GetType());
         var before = writeBack?.Capture(hostTarget);
-        TRes result;
+        var guestTarget = GetGuestTarget(hostTarget, out var ownsGuestTarget);
         try
         {
-            result = invoke(method, guestTarget);
+            TRes result;
+            try
+            {
+                result = invoke(method, guestTarget);
+            }
+            catch (IsolatedException) when (writeBack is not null)
+            {
+                // Like a normal lambda, assignments made before the exception stay visible.
+                WriteBack(writeBack, guestTarget, hostTarget, before!);
+                throw;
+            }
+
+            if (writeBack is not null)
+            {
+                WriteBack(writeBack, guestTarget, hostTarget, before!);
+            }
+            return result;
         }
-        catch (IsolatedException) when (writeBack is not null)
+        finally
         {
-            // Like a normal lambda, assignments made before the exception stay visible.
-            WriteBack(writeBack, guestTarget, hostTarget, before!);
-            throw;
+            if (ownsGuestTarget)
+            {
+                guestTarget.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// The guest object to invoke a delegate on, holding the host target's current state.
+    /// </summary>
+    private IsolatedObject GetGuestTarget(object hostTarget, out bool owned)
+    {
+        var type = hostTarget.GetType();
+        if (ClosureFormatterResolver.IsCompilerGeneratedClosure(type))
+        {
+            // Reuse the copy made on an earlier call and bring its fields up to date.
+            owned = false;
+            if (_delegateTargetCache.TryGetValue(hostTarget, out var cached))
+            {
+                RefreshGuestClosure(cached, hostTarget);
+                return cached;
+            }
+            var copy = CopyObject<object>(hostTarget);
+            _delegateTargetCache.Add(hostTarget, copy);
+            return copy;
         }
 
-        if (writeBack is not null)
+        if (HasNoInstanceFields(type))
         {
-            WriteBack(writeBack, guestTarget, hostTarget, before!);
+            // No state that could go stale, e.g. the compiler's singleton for non-capturing lambdas.
+            owned = false;
+            return _delegateTargetCache.GetValue(hostTarget, CopyObject<object>);
         }
-        return result;
+
+        // A delegate to an instance method of a user type: copy its current state for this call only.
+        owned = true;
+        return CopyObject<object>(hostTarget);
     }
+
+    private void RefreshGuestClosure(IsolatedObject guestClosure, object hostClosure)
+    {
+        var refresh = _refreshClosureMethod ??=
+            this.GetMethod("DotNetIsolator.WasmApp", "DotNetIsolator.WasmApp", null, "Helpers", "RefreshClosure", 2)
+            ?? throw new InvalidOperationException("The guest helper for refreshing closures is missing.");
+
+        // Not typeless: the guest already knows the closure's type, only the field values are sent.
+        var state = MessagePackSerializer.Serialize(hostClosure.GetType(), hostClosure, ClosureSerialization.Options);
+        refresh.InvokeVoid(null, guestClosure, state);
+    }
+
+    private static readonly ConcurrentDictionary<Type, bool> HasNoInstanceFieldsCache = new();
+
+    private static bool HasNoInstanceFields(Type type)
+        => HasNoInstanceFieldsCache.GetOrAdd(type, static t =>
+        {
+            for (var current = t; current is not null; current = current.BaseType)
+            {
+                if (current.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly).Length != 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        });
 
     private void WriteBack(ClosureWriteBack writeBack, IsolatedObject guestTarget, object hostTarget, ClosureWriteBack.Snapshot before)
     {

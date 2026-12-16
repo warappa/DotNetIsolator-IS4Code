@@ -121,7 +121,16 @@ public class IsolatedObject : IDisposable, IIsolatedGCHandle, IEquatable<Isolate
     {
         if (GuestGCHandle != 0)
         {
-            _runtimeInstance.ReleaseGCHandle(GuestGCHandle);
+            if (disposing)
+            {
+                _runtimeInstance.ReleaseGCHandle(GuestGCHandle);
+            }
+            else
+            {
+                // Finalizer thread: the runtime may be in use on another thread right now, and the
+                // guest must not be entered concurrently. The runtime releases it on its next use.
+                _runtimeInstance.ReleaseGCHandleLater(GuestGCHandle);
+            }
             GuestGCHandle = 0;
         }
         if (disposing)

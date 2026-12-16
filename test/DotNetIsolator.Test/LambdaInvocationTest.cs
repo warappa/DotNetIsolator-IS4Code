@@ -95,6 +95,33 @@ public class LambdaInvocationTest : IDisposable
     }
 
     [Fact]
+    public void SameDelegateSeesCurrentHostValuesOfOuterScope()
+    {
+        // The guest copy of the closure is reused across calls; its outer scope's closure must be
+        // refreshed too.
+        var outer = 1;
+        Func<int>? read = null;
+        {
+            var inner = 10;
+            read = () => outer + inner;
+        }
+        Assert.Equal(11, _runtime.Invoke(read));
+        outer = 2;
+        Assert.Equal(12, _runtime.Invoke(read));
+    }
+
+    [Fact]
+    public void GuestCopyIsRefreshedAfterGuestChanges()
+    {
+        var j = 0;
+        Action increment = () => { j++; };
+        _runtime.Invoke(increment);
+        j = 100;
+        _runtime.Invoke(increment);
+        Assert.Equal(101, j);
+    }
+
+    [Fact]
     public void CapturedVariablesOfNestedScopesAreWrittenBack()
     {
         var outer = 0;
