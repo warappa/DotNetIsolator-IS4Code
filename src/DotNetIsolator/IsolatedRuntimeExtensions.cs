@@ -11,7 +11,18 @@ public static class IsolatedRuntimeExtensions
             var typeArgs = type.GetGenericArguments().Select(arg => runtime.GetClass(arg)).ToArray();
             return runtime.GetClass(type.GetGenericTypeDefinition())?.MakeGenericClass(typeArgs!);
         }
-        return runtime.GetClass(type.Assembly.GetName().Name!, type.Namespace, type.DeclaringType?.Name, type.Name);
+        return runtime.GetClass(type.Assembly.GetName().Name!, type.Namespace, GetDeclaringTypeNames(type), type.Name);
+    }
+
+    /// <summary>All enclosing types, outermost first, in Mono's notation ("Outer/Inner"), or null.</summary>
+    private static string? GetDeclaringTypeNames(Type type)
+    {
+        if (type.DeclaringType is not { } declaringType)
+        {
+            return null;
+        }
+        var outer = GetDeclaringTypeNames(declaringType);
+        return outer is null ? declaringType.Name : $"{outer}/{declaringType.Name}";
     }
 
     public static IsolatedClass? GetClass<T>(this IsolatedRuntime runtime)

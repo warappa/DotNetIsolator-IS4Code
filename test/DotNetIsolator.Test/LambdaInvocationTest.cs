@@ -171,6 +171,31 @@ public class LambdaInvocationTest : IDisposable
         Assert.ThrowsAny<MessagePackSerializationException>(() => _runtime.Invoke(() => capturedDelegate()));
     }
 
+    [Fact]
+    public void CanInvokeLambdasOfSameNamedNestedTypesInOneRuntime()
+    {
+        // The compiler puts non-capturing lambdas into a nested class "<>c" of each class, so the
+        // class lookup must tell these apart by their declaring types.
+        Assert.Equal(1, _runtime.Invoke(FirstLambdaHolder.Get()));
+        Assert.Equal(2, _runtime.Invoke(SecondLambdaHolder.Get()));
+        Assert.Equal(3, _runtime.Invoke(SecondLambdaHolder.Nested.Get()));
+    }
+
+    private static class FirstLambdaHolder
+    {
+        public static Func<int> Get() => static () => 1;
+    }
+
+    private static class SecondLambdaHolder
+    {
+        public static Func<int> Get() => static () => 2;
+
+        public static class Nested
+        {
+            public static Func<int> Get() => static () => 3;
+        }
+    }
+
     public void Dispose()
     {
         ((IDisposable)_runtime).Dispose();

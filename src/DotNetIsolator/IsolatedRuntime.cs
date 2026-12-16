@@ -40,6 +40,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     private readonly Func<int, int, int, int> _makeGenericClass;
     private readonly Func<int, int, int, int> _makeGenericMethod;
 
+    // TypeName includes the declaring types ("Outer/Inner"): nested types of different classes often share a name (e.g. "<>c").
     private readonly ConcurrentDictionary<(string AssemblyName, string? Namespace, string TypeName), IsolatedClass> _classLookupCache = new();
     private readonly ConcurrentDictionary<(int MonoClass, string MethodName, int NumArgs), IsolatedMethod> _methodLookupCache = new();
     private readonly ConcurrentDictionary<(string AssemblyName, string MethodDesc, bool MatchNamespace), IsolatedMethod> _globalMethodLookupCache = new();
@@ -139,13 +140,13 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     {
         try
         {
-            return _classLookupCache.GetOrAdd((assemblyName, @namespace, className), info => {
-                var monoClassName = declaringTypeName is null ? className : $"{declaringTypeName}/{className}";
+            var monoClassName = declaringTypeName is null ? className : $"{declaringTypeName}/{className}";
+            return _classLookupCache.GetOrAdd((assemblyName, @namespace, monoClassName), info => {
                 // All these CopyValue strings are freed inside the C code
                 var monoClassPtr = _lookupDotNetClass(
                     CopyValue(info.AssemblyName),
                     CopyValue(info.Namespace),
-                    CopyValue(monoClassName));
+                    CopyValue(info.TypeName));
 
                 if (monoClassPtr == 0)
                 {
