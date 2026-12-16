@@ -33,5 +33,8 @@ MonoAssembly* dotnetisolator_assembly_search_hook(MonoAssemblyName* aname, void*
 }
 
 void dotnetisolator_add_assembly_search_hook() {
-	mono_install_assembly_search_hook(dotnetisolator_assembly_search_hook, NULL);
+	// Postload: the host is only asked for assemblies the guest doesn't have itself (in its bundle).
+	// Otherwise the host's loaders would override the guest's own dependencies, e.g. a host app's
+	// MessagePack.dll of a different version would replace the one the guest was built with.
+	mono_install_assembly_postload_search_hook(dotnetisolator_assembly_search_hook, NULL);
 }
