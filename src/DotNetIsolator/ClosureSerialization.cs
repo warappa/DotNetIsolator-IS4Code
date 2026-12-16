@@ -60,9 +60,10 @@ internal sealed class ClosureWriteBack
     private readonly Target[] _targets;
     private readonly Dictionary<string, int> _indexByName;
 
-    private ClosureWriteBack(Target[] targets)
+    private ClosureWriteBack(Target[] targets, bool canSkipRefresh)
     {
         _targets = targets;
+        CanSkipRefresh = canSkipRefresh;
         _indexByName = new Dictionary<string, int>(targets.Length);
         for (var i = 0; i < targets.Length; i++)
         {
@@ -100,7 +101,7 @@ internal sealed class ClosureWriteBack
                 targets.Add(new Target(field, null));
             }
         }
-        return targets.Count == 0 ? null : new ClosureWriteBack(targets.ToArray());
+        return targets.Count == 0 ? null : new ClosureWriteBack(targets.ToArray(), HasOnlyImmutableValues(type));
     }
 
     private static bool IsAssignableVariable(FieldInfo field)
@@ -111,6 +112,51 @@ internal sealed class ClosureWriteBack
         }
         var type = field.FieldType;
         return type != typeof(object) && !type.IsInterface && !type.IsAbstract;
+    }
+
+    /// <summary>
+    /// Whether a cached guest copy of this closure may be reused without a refresh when the host's
+    /// values equal the guest state read on the last write-back (see <see cref="MatchesGuestState"/>).
+    /// <para>
+    /// Only if every captured variable, including those of outer scopes, holds an immutable value:
+    /// then only an assignment to the closure's fields can change the guest copy, and every
+    /// assignment made during a call shows in the state read back afterwards. An object, in
+    /// contrast, may be referenced and changed by guest code outside our calls (e.g. through a
+    /// static field), which the host can't see.
+    /// </para>
+    /// <para>
+    /// The types must also survive a round trip through their serialized form unchanged, so that
+    /// equal bytes mean the guest copy is exactly what a refresh would produce. That excludes
+    /// <see cref="DateTime"/> and <see cref="DateTimeOffset"/> (MessagePack converts to UTC and
+    /// drops <see cref="DateTime.Kind"/>).
+    /// </para>
+    /// </summary>
+    public bool CanSkipRefresh { get; }
+
+    /// <summary>
+    /// Whether the host closure's current state is exactly the guest state read on the last
+    /// write-back, so the cached guest copy is up to date.
+    /// </summary>
+    public bool MatchesGuestState(object closure, byte[] guestState)
+        => CanSkipRefresh
+            && MessagePackSerializer.Serialize(closure.GetType(), closure, ClosureFormatterResolver.WireOptions)
+                .AsSpan().SequenceEqual(guestState);
+
+    private static bool HasOnlyImmutableValues(Type closureType)
+        => ClosureFormatterResolver.GetStateFields(closureType).All(field =>
+            ClosureFormatterResolver.IsCompilerGeneratedClosure(field.FieldType)
+                ? HasOnlyImmutableValues(field.FieldType)
+                : IsImmutableValue(field.FieldType));
+
+    private static bool IsImmutableValue(Type type)
+    {
+        type = Nullable.GetUnderlyingType(type) ?? type;
+        return (type.IsPrimitive && type != typeof(IntPtr) && type != typeof(UIntPtr))
+            || type.IsEnum
+            || type == typeof(string)
+            || type == typeof(decimal)
+            || type == typeof(Guid)
+            || type == typeof(TimeSpan);
     }
 
     /// <summary>

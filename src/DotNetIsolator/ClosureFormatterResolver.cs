@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using MessagePack;
 using MessagePack.Formatters;
+using MessagePack.Resolvers;
 
 namespace DotNetIsolator;
 
@@ -20,6 +21,14 @@ namespace DotNetIsolator;
 internal sealed class ClosureFormatterResolver : IFormatterResolver
 {
     public static readonly ClosureFormatterResolver Instance = new();
+
+    /// <summary>
+    /// The options the guest serializes results with, including a closure sent back for write-back.
+    /// The host uses the same options to compare its state with the guest's byte for byte.
+    /// </summary>
+    public static readonly MessagePackSerializerOptions WireOptions =
+        ContractlessStandardResolverAllowPrivate.Options.WithResolver(
+            CompositeResolver.Create(Instance, ContractlessStandardResolverAllowPrivate.Instance));
 
     private ClosureFormatterResolver()
     {

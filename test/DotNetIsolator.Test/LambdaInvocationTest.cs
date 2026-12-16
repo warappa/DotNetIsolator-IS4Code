@@ -199,6 +199,47 @@ public class LambdaInvocationTest : IDisposable
     }
 
     [Fact]
+    public void ClosureWithReferenceTypeIsRefreshedEvenIfHostStateIsUnchanged()
+    {
+        // The guest keeps a reference to its copy of the list and changes it between our calls.
+        // The host's state equals the last write-back, but the guest copy is not what the host
+        // has, so the refresh must not be skipped for reference types.
+        var list = new List<int>();
+        Action add = () =>
+        {
+            GuestStash.SavedList ??= list;
+            list.Add(1);
+        };
+        _runtime.Invoke(add);
+        _runtime.Invoke(static () => GuestStash.SavedList!.Add(99));
+        _runtime.Invoke(add);
+
+        Assert.Equal(new[] { 1, 1 }, list);
+    }
+
+    [Fact]
+    public void CallbackChangeDuringCallReachesGuestOnNextCall()
+    {
+        // During call 1 the callback sets k on the host; the guest doesn't change k, so the host
+        // keeps 50 and no longer matches the guest state read back after call 1. Call 2 must
+        // refresh the cached guest copy instead of skipping the refresh.
+        var j = 0;
+        var k = 0;
+        _runtime.RegisterCallback("set", () => k = 50);
+        Func<int> readK = () =>
+        {
+            j++;
+            DotNetIsolatorHost.Invoke("set");
+            return k;
+        };
+
+        Assert.Equal(0, _runtime.Invoke(readK));
+        Assert.Equal(50, k);
+        Assert.Equal(50, _runtime.Invoke(readK));
+        Assert.Equal(2, j);
+    }
+
+    [Fact]
     public void CanInvokeLambdasOfSameNamedNestedTypesInOneRuntime()
     {
         // The compiler puts non-capturing lambdas into a nested class "<>c" of each class, so the
@@ -206,6 +247,12 @@ public class LambdaInvocationTest : IDisposable
         Assert.Equal(1, _runtime.Invoke(FirstLambdaHolder.Get()));
         Assert.Equal(2, _runtime.Invoke(SecondLambdaHolder.Get()));
         Assert.Equal(3, _runtime.Invoke(SecondLambdaHolder.Nested.Get()));
+    }
+
+    /// <summary>State that lives in the guest across calls (each runtime has its own statics).</summary>
+    private static class GuestStash
+    {
+        public static List<int>? SavedList;
     }
 
     private static class FirstLambdaHolder

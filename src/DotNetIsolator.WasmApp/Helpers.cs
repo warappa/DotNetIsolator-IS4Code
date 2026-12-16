@@ -8,13 +8,6 @@ namespace DotNetIsolator.WasmApp;
 
 public static class Helpers
 {
-    // Closures need their own formatter: the compiler's delegate cache fields can't be serialized.
-    private static readonly MessagePackSerializerOptions SerializeOptions =
-        ContractlessStandardResolverAllowPrivate.Options.WithResolver(
-            CompositeResolver.Create(
-                ClosureFormatterResolver.Instance,
-                ContractlessStandardResolverAllowPrivate.Instance));
-
     public static unsafe object? Deserialize<T>(byte* value, int valueLength)
     {
         var memory = new UnmanagedMemoryManager(value, valueLength).Memory;
@@ -38,7 +31,8 @@ public static class Helpers
     {
         // TODO: Should we really be pinning the result value here, or is it safe to return
         // a MonoObject* to unmanaged code and then use mono_gchandle_new(..., true) from there?
-        return MessagePackSerializer.Serialize(value, SerializeOptions);
+        // Closures need their own formatter: the compiler's delegate cache fields can't be serialized.
+        return MessagePackSerializer.Serialize(value, ClosureFormatterResolver.WireOptions);
     }
 
     private static readonly ConcurrentDictionary<Type, Dictionary<string, FieldInfo>> ClosureFieldsByType = new();

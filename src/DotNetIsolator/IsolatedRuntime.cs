@@ -50,7 +50,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     private readonly ConcurrentQueue<int> _pendingGCHandleReleases = new();
     // Guest copies of delegate targets, kept as long as the host target lives. When the host target
     // is collected, the copy's finalizer queues its release (see ReleaseGCHandleLater).
-    private readonly ConditionalWeakTable<object, IsolatedObject> _delegateTargetCache = new();
+    private readonly ConditionalWeakTable<object, CachedGuestTarget> _delegateTargetCache = new();
     private IsolatedMethod? _refreshClosureMethod;
     private bool _isDisposed;
 
@@ -572,7 +572,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
 
         var writeBack = ClosureWriteBack.For(hostTarget.GetType());
         var before = writeBack?.Capture(hostTarget);
-        var guestTarget = GetGuestTarget(hostTarget, out var ownsGuestTarget);
+        var guestTarget = AcquireGuestTarget(hostTarget, writeBack, out var cached);
         try
         {
             TRes result;
@@ -583,55 +583,99 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
             catch (IsolatedException) when (writeBack is not null)
             {
                 // Like a normal lambda, assignments made before the exception stay visible.
-                WriteBack(writeBack, guestTarget, hostTarget, before!);
+                WriteBack(writeBack, guestTarget, hostTarget, before!, cached);
                 throw;
             }
 
             if (writeBack is not null)
             {
-                WriteBack(writeBack, guestTarget, hostTarget, before!);
+                WriteBack(writeBack, guestTarget, hostTarget, before!, cached);
             }
             return result;
         }
         finally
         {
-            if (ownsGuestTarget)
+            if (cached is null)
             {
                 guestTarget.Dispose();
+            }
+            else
+            {
+                cached.InUse = false;
             }
         }
     }
 
     /// <summary>
     /// The guest object to invoke a delegate on, holding the host target's current state.
+    /// <paramref name="cached"/> is the cache entry it belongs to, or <c>null</c> if the caller
+    /// owns the object and must dispose it.
     /// </summary>
-    private IsolatedObject GetGuestTarget(object hostTarget, out bool owned)
+    private IsolatedObject AcquireGuestTarget(object hostTarget, ClosureWriteBack? writeBack, out CachedGuestTarget? cached)
     {
         var type = hostTarget.GetType();
         if (ClosureFormatterResolver.IsCompilerGeneratedClosure(type))
         {
-            // Reuse the copy made on an earlier call and bring its fields up to date.
-            owned = false;
-            if (_delegateTargetCache.TryGetValue(hostTarget, out var cached))
+            if (_delegateTargetCache.TryGetValue(hostTarget, out var entry))
             {
-                RefreshGuestClosure(cached, hostTarget);
-                return cached;
+                if (entry.InUse)
+                {
+                    // Re-entered, e.g. from a host callback during a call of the same delegate. The
+                    // running call's copy must not be changed under it: use a copy for this call.
+                    cached = null;
+                    return CopyObject<object>(hostTarget);
+                }
+
+                // Valid again only after this call's write-back.
+                var syncedState = entry.SyncedState;
+                entry.SyncedState = null;
+                if (syncedState is null || writeBack is null || !writeBack.MatchesGuestState(hostTarget, syncedState))
+                {
+                    RefreshGuestClosure(entry.Object, hostTarget);
+                }
             }
-            var copy = CopyObject<object>(hostTarget);
-            _delegateTargetCache.Add(hostTarget, copy);
-            return copy;
+            else
+            {
+                entry = new CachedGuestTarget(CopyObject<object>(hostTarget));
+                _delegateTargetCache.Add(hostTarget, entry);
+            }
+
+            entry.InUse = true;
+            cached = entry;
+            return entry.Object;
         }
 
         if (HasNoInstanceFields(type))
         {
             // No state that could go stale, e.g. the compiler's singleton for non-capturing lambdas.
-            owned = false;
-            return _delegateTargetCache.GetValue(hostTarget, CopyObject<object>);
+            // Never marked in use: there is nothing a re-entrant call could change.
+            cached = _delegateTargetCache.GetValue(hostTarget, target => new CachedGuestTarget(CopyObject<object>(target)));
+            return cached.Object;
         }
 
         // A delegate to an instance method of a user type: copy its current state for this call only.
-        owned = true;
+        cached = null;
         return CopyObject<object>(hostTarget);
+    }
+
+    /// <summary>A guest copy of a delegate target, kept as long as the host target lives.</summary>
+    private sealed class CachedGuestTarget
+    {
+        public CachedGuestTarget(IsolatedObject @object)
+        {
+            Object = @object;
+        }
+
+        public IsolatedObject Object { get; }
+
+        /// <summary>
+        /// The guest copy's state as read on the last write-back, if the closure qualifies for
+        /// skipping the refresh (<see cref="ClosureWriteBack.CanSkipRefresh"/>); otherwise null.
+        /// </summary>
+        public byte[]? SyncedState { get; set; }
+
+        /// <summary>Set while a call runs on <see cref="Object"/>.</summary>
+        public bool InUse { get; set; }
     }
 
     private void RefreshGuestClosure(IsolatedObject guestClosure, object hostClosure)
@@ -660,12 +704,16 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
             return true;
         });
 
-    private void WriteBack(ClosureWriteBack writeBack, IsolatedObject guestTarget, object hostTarget, ClosureWriteBack.Snapshot before)
+    private void WriteBack(ClosureWriteBack writeBack, IsolatedObject guestTarget, object hostTarget, ClosureWriteBack.Snapshot before, CachedGuestTarget? cached)
     {
         // Method pointer 0 makes the guest serialize the instance itself.
         InvokeMethod(0, guestTarget, default, bytes =>
         {
             writeBack.Apply(bytes, hostTarget, before);
+            if (cached is not null && writeBack.CanSkipRefresh)
+            {
+                cached.SyncedState = bytes.ToArray();
+            }
             return true;
         });
     }
