@@ -110,6 +110,8 @@ MonoGenericInst *
 mono_metadata_get_generic_inst(int type_argc, MonoType **type_argv);
 
 void* deserialize_param(void* length_prefixed_buffer, MonoType* param_type, MonoGCHandle* value_handle, MonoObject** exception_buf) {
+	*value_handle = NULL;
+
 	if (!length_prefixed_buffer) {
 		return NULL;
 	}
@@ -191,16 +193,33 @@ void serialize_return_value(MonoObject* value, RunnerInvocation* invocation, Mon
 		return;
 	}
 
+	if (!byte_array) {
+		// Serialize never returns null for a non-null value; treat it as "no result" rather than dereferencing it
+		invocation->result_ptr = NULL;
+		return;
+	}
+
 	invocation->result_ptr = mono_array_addr_with_size((MonoArray*)byte_array, 1, 0);
 	invocation->result_length = mono_array_length((MonoArray*)byte_array);
 	invocation->result_handle = (MonoGCHandle)mono_gchandle_new(byte_array, /* pinned */ 1);
 }
 
-MonoString* empty_string_on_null(MonoString* str) {
-	if (!str) {
-		return mono_string_empty(mono_get_root_domain());
+// Converts a managed exception into the text reported to the host. Never returns NULL: the host
+// treats a non-NULL message as "an error occurred", so a NULL here would hide the failure.
+MonoString* exception_message(MonoObject* exc) {
+	MonoObject* tostring_exc = NULL;
+	MonoString* message = mono_object_to_string(exc, &tostring_exc);
+	if (message && !tostring_exc) {
+		return message;
 	}
-	return str;
+
+	// ToString() itself threw or returned null: fall back to the exception's type name
+	MonoClass* exc_class = mono_object_get_class(exc);
+	const char* exc_namespace = mono_class_get_namespace(exc_class);
+	char fallback[512];
+	snprintf(fallback, sizeof(fallback), "%s%s%s (ToString() failed)",
+		exc_namespace, *exc_namespace ? "." : "", mono_class_get_name(exc_class));
+	return mono_string_new(mono_get_root_domain(), fallback);
 }
 
 __attribute__((export_name("dotnetisolator_invoke_method")))
@@ -216,6 +235,10 @@ void dotnetisolator_invoke_method(RunnerInvocation* invocation) {
 	int num_args = invocation->args_length_prefixed_buffers_length;
 	void* method_params[num_args];
 	MonoGCHandle arg_handles[num_args];
+	for (int i = 0; i < num_args; i++) {
+		// Initialized up front so the cleanup below is safe even if deserialization stops early
+		arg_handles[i] = NULL;
+	}
 	for (int i = 0; i < num_args; i++) {
 		void* arg_length_prefixed_buffer = invocation->args_length_prefixed_buffers[i];
 		MonoType* param_type = NULL;
@@ -252,22 +275,22 @@ void dotnetisolator_invoke_method(RunnerInvocation* invocation) {
 			result = target;
 		}
 
-		for (int i = 0; i < num_args; i++) {
-			if (arg_handles[i]) {
-				mono_gchandle_free((uint32_t)arg_handles[i]);
-			}
-		}
-
 		if (!exc) {
 			serialize_return_value(result, invocation, &exc);
 		}
 	}
 
+	// Release the argument handles on every path, including when deserializing an argument failed
+	for (int i = 0; i < num_args; i++) {
+		if (arg_handles[i]) {
+			mono_gchandle_free((uint32_t)arg_handles[i]);
+		}
+	}
+
 	if (exc) {
-		// Return a string representation of the error
-		MonoObject* ignored_tostring_exception;
+		// Return a string representation of the error and the exception itself as a handle
 		invocation->result_type = RESULT_TYPE_HANDLE;
-		invocation->result_exception = empty_string_on_null(mono_object_to_string(exc, &ignored_tostring_exception));
+		invocation->result_exception = exception_message(exc);
 		serialize_return_value(exc, invocation, &exc);
 	}
 }
@@ -281,8 +304,7 @@ MonoGCHandle dotnetisolator_deserialize_object(void* length_prefixed_buffer, Mon
 
 	if (exc) {
 		// Return a string representation of the error and the exception handle
-		MonoObject* ignored_tostring_exception;
-		*err_msg = empty_string_on_null(mono_object_to_string(exc, &ignored_tostring_exception));
+		*err_msg = exception_message(exc);
 		*class = mono_object_get_class(exc);
 		return (MonoGCHandle)mono_gchandle_new(exc, /* pinned */ 0);
 	} else {
@@ -310,6 +332,8 @@ MonoMethod* get_member_handle_dotnet_method;
 
 __attribute__((export_name("dotnetisolator_unreflect_member")))
 void dotnetisolator_unreflect_member(MonoGCHandle gcHandle, int* type, void** ptr, MonoString** exception_msg) {
+	*exception_msg = NULL;
+
 	if (get_member_handle_dotnet_method == 0) {
 		get_member_handle_dotnet_method = lookup_dotnet_method(HELPERS_CLASS, "GetMemberHandle", 3);
 	}
@@ -325,8 +349,7 @@ void dotnetisolator_unreflect_member(MonoGCHandle gcHandle, int* type, void** pt
 
 	if (exc) {
 		// Return a string representation of the error
-		MonoObject* ignored_tostring_exception;
-		*exception_msg = empty_string_on_null(mono_object_to_string(exc, &ignored_tostring_exception));
+		*exception_msg = exception_message(exc);
 		return;
 	}
 

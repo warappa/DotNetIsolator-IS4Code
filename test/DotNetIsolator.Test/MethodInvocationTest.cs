@@ -75,6 +75,18 @@ public class MethodInvocationTest : IDisposable
         var ex = Assert.Throws<IsolatedException>(() => obj.InvokeVoid(nameof(TestClass.ThrowException)));
         Assert.Contains("System.InvalidTimeZoneException: This is a guest exception", ex.ToString());
         Assert.Contains($"at {typeof(TestClass).FullName!.Replace('+', '.')}.ThrowException()", ex.ToString());
+        // The message itself must carry the guest exception text, also for void methods
+        Assert.Contains("System.InvalidTimeZoneException: This is a guest exception", ex.Message);
+    }
+
+    [Fact]
+    public void GuestExceptionsFromMethodsWithResultSurfaceInHost()
+    {
+        var obj = _runtime.CreateObject<TestClass>();
+
+        var ex = Assert.Throws<IsolatedException>(() => obj.Invoke<int>(nameof(TestClass.ThrowExceptionWithResult)));
+        Assert.Contains("System.InvalidTimeZoneException: This is a guest exception with result", ex.Message);
+        Assert.Contains($"at {typeof(TestClass).FullName!.Replace('+', '.')}.ThrowExceptionWithResult()", ex.Message);
     }
 
     [Fact]
@@ -149,6 +161,9 @@ public class MethodInvocationTest : IDisposable
 
             public void ThrowException()
                 => throw new InvalidTimeZoneException("This is a guest exception");
+
+            public int ThrowExceptionWithResult()
+                => throw new InvalidTimeZoneException("This is a guest exception with result");
 
         public class MyComplexObject
         {
