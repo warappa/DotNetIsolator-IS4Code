@@ -15,7 +15,8 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="MessagePack" Version="2.5.103" />
+		<!-- Runs in the guest: 2.5.187+ seeds SipHash from RandomNumberGenerator, which WASI does not support -->
+		<PackageReference Include="MessagePack" Version="2.5.172" />
 	</ItemGroup>
 
 	<ItemGroup>

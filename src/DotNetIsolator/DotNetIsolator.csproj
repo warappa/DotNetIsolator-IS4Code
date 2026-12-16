@@ -14,7 +14,7 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="MessagePack" Version="2.5.103" />
+		<PackageReference Include="MessagePack" Version="2.5.307" />
 		<PackageReference Include="Wasmtime" Version="44.0.0" />
 		<PackageReference Include="Microsoft.Bcl.HashCode" Version="1.1.1" />
 		<PackageReference Include="System.Memory" Version="4.5.5" />
