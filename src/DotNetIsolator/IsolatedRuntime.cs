@@ -52,6 +52,8 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
     // is collected, the copy's finalizer queues its release (see ReleaseGCHandleLater).
     private readonly ConditionalWeakTable<object, CachedGuestTarget> _delegateTargetCache = new();
     private IsolatedMethod? _refreshClosureMethod;
+    private IsolatedMethod? _describeExceptionMethod;
+    private bool _isDescribingException;
     private readonly IsolatedRuntimeOptions _options;
     private bool _isDisposed;
 
@@ -195,7 +197,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
             if (errorMessageBuf.Value != 0)
             {
                 var errorMessage = ReadDotNetString(errorMessageBuf.Value);
-                throw new IsolatedException(errorMessage, new IsolatedObject(this, gcHandle, monoClassPtrBuf.Value));
+                throw CreateGuestException(errorMessage, new IsolatedObject(this, gcHandle, monoClassPtrBuf.Value));
             }
 
             return new IsolatedObject(this, gcHandle, monoClassPtrBuf.Value);
@@ -356,7 +358,7 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
             if (invocation.ResultException != 0)
             {
                 var exceptionString = ReadDotNetString(invocation.ResultException);
-                throw new IsolatedException(exceptionString == "" ? null : exceptionString, new IsolatedObject(this, invocation.ResultGCHandle, invocation.ResultPtr));
+                throw CreateGuestException(exceptionString == "" ? null : exceptionString, new IsolatedObject(this, invocation.ResultGCHandle, invocation.ResultPtr));
             }
 
             if (invocation.ResultPtr == 0)
@@ -396,6 +398,35 @@ public class IsolatedRuntime : MemoryManager<byte>, IDisposable
         {
             _free(wasmPtr);
         }
+    }
+
+    /// <summary>
+    /// The exception to throw for an exception the guest threw: asks the guest to describe it, so
+    /// the host can recreate it as <see cref="Exception.InnerException"/>.
+    /// </summary>
+    private IsolatedException CreateGuestException(string? message, IsolatedObject exceptionObject)
+    {
+        GuestExceptionInfo? info = null;
+        // If describing fails with a guest exception, don't describe that one too.
+        if (!_isDescribingException)
+        {
+            _isDescribingException = true;
+            try
+            {
+                var describe = _describeExceptionMethod ??=
+                    this.GetMethod("DotNetIsolator.WasmApp", "DotNetIsolator.WasmApp", null, "Helpers", "DescribeException", 1);
+                info = describe?.Invoke<IsolatedObject, GuestExceptionInfo>(null, exceptionObject);
+            }
+            catch (Exception ex) when (ex is IsolatedException or MessagePackSerializationException)
+            {
+                // Couldn't be described: the exception keeps only the guest's message.
+            }
+            finally
+            {
+                _isDescribingException = false;
+            }
+        }
+        return IsolatedException.FromGuest(message, exceptionObject, info, _options.AllowGuestType);
     }
 
     internal IsolatedObject GetReflectionClass(int monoClassPtr)

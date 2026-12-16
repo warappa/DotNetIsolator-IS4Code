@@ -78,6 +78,10 @@ public static class Helpers
         }
     }
 
+    /// <summary>Called by the host to report an exception thrown in the guest.</summary>
+    internal static GuestExceptionInfo DescribeException(Exception exception)
+        => GuestExceptionInfo.Describe(exception);
+
     public static void GetMemberHandle(object member, ref MemberTypes memberType, ref IntPtr handle)
     {
         memberType = (member as MemberInfo)?.MemberType ?? 0;

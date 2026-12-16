@@ -22,6 +22,7 @@
 	<ItemGroup>
 		<!-- Shared with the host, so closures have the same wire format in both directions -->
 		<Compile Include="..\DotNetIsolator\ClosureFormatterResolver.cs" />
+		<Compile Include="..\DotNetIsolator\GuestExceptionInfo.cs" />
 	</ItemGroup>
 
 	<ItemGroup>

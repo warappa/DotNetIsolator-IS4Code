@@ -282,17 +282,11 @@ internal sealed class ClosureWriteBack
             return null;
         }
 
-        // Only resolves types of assemblies already loaded in the host; nothing gets loaded.
-        var type = Type.GetType(typeName, FindLoadedAssembly, typeResolver: null, throwOnError: false);
+        var type = GuestTypes.Resolve(typeName);
         return type is not null && !type.IsAbstract && !type.IsInterface && declaredType.IsAssignableFrom(type) && allowGuestType(type)
             ? type
             : null;
     }
-
-    private static Assembly? FindLoadedAssembly(AssemblyName name)
-        => name.Name == "System.Private.CoreLib"
-            ? typeof(object).Assembly
-            : AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(assembly => assembly.GetName().Name == name.Name);
 
     private static string Truncate(string text)
         => text.Length <= 200 ? text : text.Substring(0, 200) + "…";

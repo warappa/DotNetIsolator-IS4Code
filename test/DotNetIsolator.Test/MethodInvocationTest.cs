@@ -77,6 +77,9 @@ public class MethodInvocationTest : IDisposable
         Assert.Contains($"at {typeof(TestClass).FullName!.Replace('+', '.')}.ThrowException()", ex.ToString());
         // The message itself must carry the guest exception text, also for void methods
         Assert.Contains("System.InvalidTimeZoneException: This is a guest exception", ex.Message);
+        // The original exception is recreated on the host
+        var inner = Assert.IsType<InvalidTimeZoneException>(ex.InnerException);
+        Assert.Equal("This is a guest exception", inner.Message);
     }
 
     [Fact]
